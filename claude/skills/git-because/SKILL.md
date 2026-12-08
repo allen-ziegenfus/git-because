@@ -40,6 +40,8 @@ git because add FILE:LINE[-END] --before "…" --change "…" --why "…" [--alt
 
 ## 3. Review, then post
 
+0. **Fact-check before showing anything.** Hand the entries (`git because log BASE..HEAD`) and the code to an independent subagent that has not seen your reasoning. It checks each Before / Change against the code at both ends, each technical claim in Why / Alternatives against the library source, and each Verified against the named tests (do they exist, do they assert that, do the counts add up), and labels each note OK, INACCURATE or UNVERIFIABLE. Fix what it finds with `git because set`. Reasons taken from the original transcripts can still be wrong: the session that wrote the code can misunderstand a library too.
+
 1. `git because pr BASE..HEAD -o annotations.json` reports placed, superseded and missing-use-case counts, and writes `{file, line, note}` entries for a diff viewer.
 2. Show the user the comments (`git because post BASE..HEAD --repo OWNER/REPO --number N --dry-run`).
 3. **Wording.** Review comments are public. For security fixes, describe what the code does now; don't describe what an attacker could do before.
@@ -48,6 +50,7 @@ git because add FILE:LINE[-END] --before "…" --change "…" --why "…" [--alt
 ## Don'ts
 
 - Don't push `refs/notes/because` unless the user asks: pushed notes are fetchable by anyone who can read the repo.
+- After posting, a correction is `git because set` plus a PATCH of the matching comment (`gh api -X PATCH repos/OWNER/REPO/pulls/comments/ID -f body=…`); match comments by path and their Change paragraph, since GitHub returns `line: null` for review comments.
 - Don't post without the user seeing the comments.
 - Don't annotate everything; a dozen comments on a small PR is already a lot.
 - Notes don't follow commits that a merge rewrites (cherry-pick, rebase-merge) unless copied.
