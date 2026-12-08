@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Installs git because for the current user: the command, notes that follow
-# rewrites, and (optionally) the pre-commit and post-commit hooks and the Claude Code skill.
+# Installs git because for the current user: the command and (optionally) the pre-commit and post-commit hooks and the Claude Code skill.
 #
 #   ./install.sh [--hook] [--skill]
 
@@ -18,10 +17,7 @@ function main {
 
 	ln -sfn "${source_dir}/git-because" "${HOME}/.local/bin/git-because"
 
-	git config --global notes.rewriteRef refs/notes/because
-	git config --global notes.rewriteMode concatenate
-
-	echo "Installed ~/.local/bin/git-because; notes on refs/notes/because follow amend, rebase and squash."
+	echo "Installed ~/.local/bin/git-because. Notes follow amend, rebase and squash in every repo where git because has written one."
 
 	local argument
 

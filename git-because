@@ -86,6 +86,25 @@ def write_pending(entries):
 		f.write(write_jsonl(entries))
 
 
+def write_note(rev, entries):
+	"""Replace the note on REV, and make notes in this repo follow rewrites."""
+
+	with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
+		f.write(write_jsonl(entries))
+
+	try:
+		git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, rev)
+	finally:
+		os.unlink(f.name)
+
+	# Set per repo, not globally: git warns on every amend and rebase in a
+	# repo whose notes.rewriteRef does not exist yet.
+
+	if git("config", "--local", "--get", "notes.rewriteRef", check=False).stdout.strip() != NOTES_REF:
+		git("config", "--local", "notes.rewriteRef", NOTES_REF)
+		git("config", "--local", "notes.rewriteMode", "concatenate")
+
+
 def read_note(rev):
 	result = git("notes", "--ref", NOTES_REF, "show", rev, check=False)
 
@@ -274,13 +293,7 @@ def add_retro(args, path, line, end):
 	entry = build_entry(args, orig_path, orig_line, end and orig_line + (end - line), lines)
 	note = read_note(sha) + [entry]
 
-	with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
-		f.write(write_jsonl(note))
-
-	try:
-		git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, sha)
-	finally:
-		os.unlink(f.name)
+	write_note(sha, note)
 
 	print(f"{git('log', '-1', '--format=%h %s', sha).stdout.strip()[:70]}\n  {orig_path}:{orig_line}  {lines[orig_line - 1].strip()[:60]}")
 
@@ -305,13 +318,7 @@ def cmd_set(args):
 		else:
 			matches[0].pop(key, None)
 
-	with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
-		f.write(write_jsonl(entries))
-
-	try:
-		git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, sha)
-	finally:
-		os.unlink(f.name)
+	write_note(sha, entries)
 
 
 def cmd_pending(args):
@@ -353,13 +360,7 @@ def cmd_hook(args):
 	if attach:
 		note = read_note("HEAD") + attach
 
-		with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
-			f.write(write_jsonl(note))
-
-		try:
-			git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, "HEAD")
-		finally:
-			os.unlink(f.name)
+		write_note("HEAD", note)
 
 		print(f"git because: attached {len(attach)} note(s) to {git('rev-parse', '--short', 'HEAD').stdout.strip()}", file=sys.stderr)
 
@@ -645,13 +646,11 @@ def cmd_check(args):
 
 
 def cmd_install(args):
-	git("config", "notes.rewriteRef", NOTES_REF)
-	git("config", "notes.rewriteMode", "concatenate")
-	git("config", "notes.rewrite.amend", "true")
-	git("config", "notes.rewrite.rebase", "true")
+	git("config", "--local", "notes.rewriteRef", NOTES_REF)
+	git("config", "--local", "notes.rewriteMode", "concatenate")
 
 	print("notes on refs/notes/because now follow amend, rebase and squash in this repo")
-	print("post-commit hook must run: git because hook")
+	print("(git because also does this by itself the first time it writes a note here)")
 
 
 def main():

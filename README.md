@@ -13,7 +13,7 @@ Needs Python 3.10+, git and, for posting, the [GitHub CLI](https://cli.github.co
 ```
 git clone https://github.com/allen-ziegenfus/git-because
 cd git-because
-./install.sh            # git-because on ~/.local/bin, notes follow rewrites
+./install.sh            # git-because on ~/.local/bin
 ./install.sh --hook     # also the pre-commit and post-commit hooks (needs a global core.hooksPath)
 ./install.sh --skill    # also the Claude Code skill
 ```
@@ -62,7 +62,7 @@ Mark a new option, override or extension point with `--extension`; `git because 
 
 - `add` saves the entry, with an anchor (the line's text and its neighbours), to `<git-dir>/because-pending.jsonl`. Inside a Claude Code session it also records `$CLAUDE_CODE_SESSION_ID`, so the transcript that produced the change can be found later. The session ID stays local: `post` never publishes it.
 - The post-commit hook (`git because hook`) moves the entries for the committed files into a note on the new commit, one JSON object per line. One per line keeps concatenated notes valid after a squash.
-- `notes.rewriteRef=refs/notes/because` makes git copy notes to rewritten commits.
+- The first note written in a repo sets `notes.rewriteRef=refs/notes/because` in that repo, so git copies notes to rewritten commits. It isn't set globally, because git warns on every amend and rebase in repos where that ref doesn't exist yet.
 - `show` blames the line to find the commit and the line's position there, then finds the entry by its anchor, so it still works after rebases moved the line.
 - `pr` maps each entry to the final diff with `git blame BASE..HEAD`. Entries whose line a later commit rewrote are reported as superseded.
 
