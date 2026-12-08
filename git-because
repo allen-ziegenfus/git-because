@@ -18,6 +18,8 @@ hub annotations JSON).
 """
 
 import argparse
+import contextlib
+import fcntl
 import datetime
 import json
 import os
@@ -26,6 +28,9 @@ import sys
 import tempfile
 
 NOTES_REF = "refs/notes/because"
+
+TEXT_FIELDS = ("before", "change", "why", "alternatives", "verified", "use_case", "source", "session")
+FLAG_FIELDS = ("extension", "reconstructed")
 
 
 def git(*args, check=True, input=None):
@@ -61,6 +66,19 @@ def read_jsonl(text):
 
 def write_jsonl(entries):
 	return "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+
+
+@contextlib.contextmanager
+def pending_lock():
+	"""Hold an exclusive lock on the pending file for a read-modify-write."""
+
+	with open(pending_path() + ".lock", "a") as f:
+		fcntl.flock(f, fcntl.LOCK_EX)
+
+		try:
+			yield
+		finally:
+			fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def read_pending():
@@ -182,10 +200,15 @@ def parse_target(target):
 	return path, int(start), int(end) if end else None
 
 
-def repo_relative(path):
-	prefix = git("rev-parse", "--show-prefix").stdout.strip()
+# The directory the command was started in, relative to the top level. main()
+# changes to the top level so every git call and file read uses root-relative
+# paths; user-given paths are converted with this prefix.
 
-	return os.path.normpath(os.path.join(prefix, path))
+PREFIX = ""
+
+
+def repo_relative(path):
+	return os.path.normpath(os.path.join(PREFIX, path))
 
 
 def span(entry):
@@ -237,10 +260,11 @@ def cmd_add(args):
 
 	entry = build_entry(args, path, line, end, lines)
 
-	entries = read_pending()
+	with pending_lock():
+		entries = read_pending()
 
-	entries.append(entry)
-	write_pending(entries)
+		entries.append(entry)
+		write_pending(entries)
 
 	print(f"pending: {path}:{line}  {lines[line - 1].strip()[:60]}")
 
@@ -313,10 +337,23 @@ def cmd_set(args):
 	for pair in args.fields:
 		key, _, value = pair.partition("=")
 
-		if value:
-			matches[0][key] = value
+		if key in TEXT_FIELDS:
+			if value:
+				matches[0][key] = value
+			elif key == "why":
+				sys.exit("why cannot be removed")
+			else:
+				matches[0].pop(key, None)
+		elif key in FLAG_FIELDS:
+			if value not in ("", "true", "false"):
+				sys.exit(f"{key} takes true or false")
+
+			if value == "true":
+				matches[0][key] = True
+			else:
+				matches[0].pop(key, None)
 		else:
-			matches[0].pop(key, None)
+			sys.exit(f"cannot set {key}; editable: {', '.join(TEXT_FIELDS + FLAG_FIELDS)}")
 
 	write_note(sha, entries)
 
@@ -329,15 +366,43 @@ def cmd_pending(args):
 		print(format_entry(entry))
 
 
+def changed_lines(path):
+	"""Line numbers of PATH that HEAD added or changed."""
+
+	parent = git("rev-parse", "--verify", "--quiet", "HEAD^", check=False).stdout.strip()
+
+	if not parent:
+		lines = file_lines("HEAD", path) or []
+
+		return set(range(1, len(lines) + 1))
+
+	diff = git("diff", "--no-color", "--no-ext-diff", "-U0", parent, "HEAD", "--", path).stdout
+	result = set()
+
+	for row in diff.splitlines():
+		if row.startswith("@@"):
+			new = row.split()[2]
+			start, _, count = new[1:].partition(",")
+			count = int(count) if count else 1
+			result.update(range(int(start), int(start) + count))
+
+	return result
+
+
 def cmd_hook(args):
+	with pending_lock():
+		attach_pending()
+
+
+def attach_pending():
 	entries = read_pending()
 
 	if not entries:
 		return
 
-	changed = set(git(
-		"diff-tree", "--root", "--no-commit-id", "--name-only", "-r",
-		"HEAD").stdout.split())
+	changed = set(p for p in git(
+		"diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z",
+		"HEAD").stdout.split("\0") if p)
 	attach = []
 	keep = []
 
@@ -349,11 +414,26 @@ def cmd_hook(args):
 
 			continue
 
-		if line != entry["line"]:
-			if entry.get("end"):
-				entry["end"] += line - entry["line"]
+		end = line + span(entry)
+		touched = sorted(n for n in changed_lines(entry["path"]) if line <= n <= end)
 
-			entry["line"] = line
+		# Blame (show, pr) looks the note up through the anchor line, so the
+		# anchor has to be a line this commit changed.
+
+		if not touched:
+			keep.append(entry)
+
+			continue
+
+		if touched[0] != line:
+			entry["anchor"] = make_anchor(file_lines("HEAD", entry["path"]), touched[0])
+
+		entry["line"] = touched[0]
+
+		if end != touched[0]:
+			entry["end"] = end
+		else:
+			entry.pop("end", None)
 
 		attach.append(entry)
 
@@ -627,7 +707,7 @@ def cmd_check(args):
 	if os.environ.get("GIT_BECAUSE_SKIP") == "1" or not check_enabled():
 		return
 
-	staged = git("diff", "--cached", "--name-only", "--diff-filter=AM").stdout.split()
+	staged = [p for p in git("diff", "--cached", "--name-only", "-z", "--diff-filter=AM").stdout.split("\0") if p]
 	covered = {e["path"] for e in read_pending()}
 	missing = [p for p in staged if p not in covered]
 
@@ -655,6 +735,14 @@ def cmd_install(args):
 
 def main():
 	argv = sys.argv[1:]
+
+	global PREFIX
+
+	top = git("rev-parse", "--show-toplevel", check=False)
+
+	if top.returncode == 0 and top.stdout.strip():
+		PREFIX = git("rev-parse", "--show-prefix").stdout.strip()
+		os.chdir(top.stdout.strip())
 	commands = {"add", "set", "post", "search", "check", "pending", "show", "log", "pr", "hook", "install", "-h", "--help"}
 
 	if argv and argv[0] not in commands:

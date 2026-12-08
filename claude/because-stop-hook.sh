@@ -37,11 +37,7 @@ function main {
 		return
 	fi
 
-	local changed
-
-	changed=$(git -C "${repo}" diff HEAD --name-only 2> /dev/null)
-
-	if [[ -z "${changed}" ]]
+	if git -C "${repo}" diff --quiet HEAD 2> /dev/null
 	then
 		return
 	fi
@@ -53,22 +49,27 @@ function main {
 	local file
 	local uncovered=()
 
-	while read -r file
+	while IFS= read -r -d "" file
 	do
 		if [[ ! -f "${pending_file}" ]] || ! jq -e --arg path "${file}" 'select(.path == $path)' "${pending_file}" &> /dev/null
 		then
 			uncovered+=("${file}")
 		fi
-	done <<< "${changed}"
+	done < <(git -C "${repo}" diff HEAD --name-only -z 2> /dev/null)
 
 	if [[ ${#uncovered[@]} -eq 0 ]]
 	then
 		return
 	fi
 
-	local state_dir="${XDG_RUNTIME_DIR:-/tmp}/git-because-stop"
+	local state_dir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}}/git-because-stop"
 
-	mkdir -p "${state_dir}"
+	mkdir -m 700 -p "${state_dir}"
+
+	if [[ -L "${state_dir}" ]] || [[ ! -O "${state_dir}" ]]
+	then
+		return
+	fi
 
 	local state_file
 
