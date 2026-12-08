@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""git why: keep the reasoning behind code changes in git notes (refs/notes/why).
+
+Entries live apart from the source tree. While coding they wait in a pending
+file inside the git dir; the post-commit hook attaches them to the commit as a
+note (JSON Lines). Read them back on the source (`git why FILE:LINE`, through
+git blame), per commit (`git why log`), or for a PR (`git why pr BASE..HEAD`,
+hub annotations JSON).
+
+  git why add FILE:LINE[-END] --why TEXT [--alternatives T] [--verified T]
+              [--use-case T] [--extension] [--reconstructed]
+  git why pending
+  git why FILE:LINE            (same as: git why show FILE:LINE)
+  git why log [REV-RANGE]
+  git why pr BASE..HEAD [-o annotations.json]
+  git why hook                 (run from post-commit)
+  git why install              (repo config: notes follow rebase/amend/squash)
+"""
+
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+NOTES_REF = "refs/notes/why"
+
+
+def git(*args, check=True, input=None):
+	result = subprocess.run(
+		["git", *args], capture_output=True, text=True, input=input)
+
+	if check and result.returncode != 0:
+		sys.exit(f"git {' '.join(args)}: {result.stderr.strip()}")
+
+	return result
+
+
+def pending_path():
+	git_dir = git("rev-parse", "--absolute-git-dir").stdout.strip()
+
+	return os.path.join(git_dir, "why-pending.jsonl")
+
+
+def read_jsonl(text):
+	entries = []
+
+	for line in text.splitlines():
+		line = line.strip()
+
+		if line.startswith("{"):
+			try:
+				entries.append(json.loads(line))
+			except json.JSONDecodeError:
+				pass
+
+	return entries
+
+
+def write_jsonl(entries):
+	return "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+
+
+def read_pending():
+	path = pending_path()
+
+	if not os.path.exists(path):
+		return []
+
+	with open(path, encoding="utf-8") as f:
+		return read_jsonl(f.read())
+
+
+def write_pending(entries):
+	path = pending_path()
+
+	if not entries:
+		if os.path.exists(path):
+			os.remove(path)
+
+		return
+
+	with open(path, "w", encoding="utf-8") as f:
+		f.write(write_jsonl(entries))
+
+
+def read_note(rev):
+	result = git("notes", "--ref", NOTES_REF, "show", rev, check=False)
+
+	return read_jsonl(result.stdout) if result.returncode == 0 else []
+
+
+def file_lines(rev, path):
+	"""Lines of PATH at REV, or in the working tree when REV is None."""
+
+	if rev is None:
+		top = git("rev-parse", "--show-toplevel").stdout.strip()
+
+		try:
+			with open(os.path.join(top, path), encoding="utf-8") as f:
+				return f.read().splitlines()
+		except OSError:
+			return None
+
+	result = git("show", f"{rev}:{path}", check=False)
+
+	return result.stdout.splitlines() if result.returncode == 0 else None
+
+
+def make_anchor(lines, line):
+	return {
+		"exact": lines[line - 1],
+		"prefix": lines[line - 2] if line >= 2 else "",
+		"suffix": lines[line] if line < len(lines) else "",
+	}
+
+
+def locate(lines, entry):
+	"""Line number of ENTRY's anchor in LINES, nearest to its recorded line."""
+
+	if lines is None:
+		return None
+
+	anchor = entry["anchor"]
+	line = entry["line"]
+
+	if 1 <= line <= len(lines) and lines[line - 1].rstrip() == anchor["exact"].rstrip():
+		return line
+
+	exact = anchor["exact"].strip()
+	best = None
+
+	for i, text in enumerate(lines, 1):
+		if text.strip() != exact:
+			continue
+
+		context = 0
+
+		if i >= 2 and lines[i - 2].strip() == anchor["prefix"].strip():
+			context += 1
+
+		if i < len(lines) and lines[i].strip() == anchor["suffix"].strip():
+			context += 1
+
+		score = (-context, abs(i - line))
+
+		if best is None or score < best[0]:
+			best = (score, i)
+
+	return best[1] if best else None
+
+
+def parse_target(target):
+	path, _, spec = target.rpartition(":")
+
+	if not path or not spec:
+		sys.exit(f"expected FILE:LINE[-END], got {target}")
+
+	start, _, end = spec.partition("-")
+
+	return path, int(start), int(end) if end else None
+
+
+def repo_relative(path):
+	prefix = git("rev-parse", "--show-prefix").stdout.strip()
+
+	return os.path.normpath(os.path.join(prefix, path))
+
+
+def span(entry):
+	return (entry.get("end") or entry["line"]) - entry["line"]
+
+
+def format_entry(entry, markdown=False):
+	parts = []
+	fields = [
+		("Before", "before"), ("Change", "change"),
+		("Why", "why"), ("Alternatives", "alternatives"),
+		("Verified", "verified"), ("Use case", "use_case")]
+
+	for label, key in fields:
+		if entry.get(key):
+			parts.append(f"**{label}:** {entry[key]}" if markdown else f"  {label}: {entry[key]}")
+
+	if entry.get("extension") and not entry.get("use_case"):
+		parts.append(
+			"⚠️ **No concrete use case yet.** Consider dropping this until one exists."
+			if markdown else "  ! extension point without a concrete use case")
+
+	if entry.get("source"):
+		parts.append(f"_Source: {entry['source']}_" if markdown else f"  Source: {entry['source']}")
+
+	if entry.get("reconstructed"):
+		parts.append("_(reason reconstructed after the change)_" if markdown else "  (reason reconstructed after the change)")
+
+	return "\n\n".join(parts) if markdown else "\n".join(parts)
+
+
+def cmd_add(args):
+	path, line, end = parse_target(args.target)
+	path = repo_relative(path)
+
+	if args.retro:
+		return add_retro(args, path, line, end)
+
+	lines = file_lines(None, path)
+
+	if lines is None:
+		sys.exit(f"cannot read {path}")
+
+	if not 1 <= line <= len(lines) or (end and not line <= end <= len(lines)):
+		sys.exit(f"{path} has {len(lines)} lines")
+
+	entry = {
+		"path": path,
+		"line": line,
+		"anchor": make_anchor(lines, line),
+		"why": args.why,
+		"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+	}
+
+	if end and end != line:
+		entry["end"] = end
+
+	for key in ("before", "change", "alternatives", "verified", "use_case", "source"):
+		if getattr(args, key):
+			entry[key] = getattr(args, key)
+
+	if args.extension:
+		entry["extension"] = True
+
+	if args.reconstructed:
+		entry["reconstructed"] = True
+
+	entries = read_pending()
+
+	entries.append(entry)
+	write_pending(entries)
+
+	print(f"pending: {path}:{line}  {lines[line - 1].strip()[:60]}")
+
+	if args.extension and not args.use_case:
+		print("warning: extension point without --use-case", file=sys.stderr)
+
+
+def build_entry(args, path, line, end, lines):
+	entry = {
+		"path": path,
+		"line": line,
+		"anchor": make_anchor(lines, line),
+		"why": args.why,
+		"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+	}
+
+	if end and end != line:
+		entry["end"] = end
+
+	for key in ("before", "change", "alternatives", "verified", "use_case", "source"):
+		if getattr(args, key):
+			entry[key] = getattr(args, key)
+
+	if args.extension:
+		entry["extension"] = True
+
+	if args.reconstructed or args.retro:
+		entry["reconstructed"] = True
+
+	return entry
+
+
+def add_retro(args, path, line, end):
+	"""Attach a reason to the commit that last changed PATH:LINE at --rev."""
+
+	result = git("blame", "--porcelain", "-L", f"{line},{line}", args.rev, "--", path, check=False)
+
+	if result.returncode != 0:
+		sys.exit(result.stderr.strip())
+
+	out = result.stdout.splitlines()
+	sha, orig_line = out[0].split()[0], int(out[0].split()[1])
+	orig_path = next((r[len("filename "):] for r in out if r.startswith("filename ")), path)
+	lines = file_lines(sha, orig_path)
+	entry = build_entry(args, orig_path, orig_line, end and orig_line + (end - line), lines)
+	note = read_note(sha) + [entry]
+
+	with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
+		f.write(write_jsonl(note))
+
+	try:
+		git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, sha)
+	finally:
+		os.unlink(f.name)
+
+	print(f"{git('log', '-1', '--format=%h %s', sha).stdout.strip()[:70]}\n  {orig_path}:{orig_line}  {lines[orig_line - 1].strip()[:60]}")
+
+
+def cmd_set(args):
+	"""Change fields of the note entry for PATH:LINE (as recorded) on COMMIT."""
+
+	sha = git("rev-parse", args.commit).stdout.strip()
+	path, line, _ = parse_target(args.target)
+	path = repo_relative(path)
+	entries = read_note(sha)
+	matches = [e for e in entries if e["path"] == path and e["line"] == line]
+
+	if len(matches) != 1:
+		sys.exit(f"{len(matches)} entries for {path}:{line} on {sha[:10]}")
+
+	for pair in args.fields:
+		key, _, value = pair.partition("=")
+
+		if value:
+			matches[0][key] = value
+		else:
+			matches[0].pop(key, None)
+
+	with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
+		f.write(write_jsonl(entries))
+
+	try:
+		git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, sha)
+	finally:
+		os.unlink(f.name)
+
+
+def cmd_pending(args):
+	for entry in read_pending():
+		line = locate(file_lines(None, entry["path"]), entry)
+
+		print(f"{entry['path']}:{line or '?'}  {entry['anchor']['exact'].strip()[:60]}")
+		print(format_entry(entry))
+
+
+def cmd_hook(args):
+	entries = read_pending()
+
+	if not entries:
+		return
+
+	changed = set(git(
+		"diff-tree", "--root", "--no-commit-id", "--name-only", "-r",
+		"HEAD").stdout.split())
+	attach = []
+	keep = []
+
+	for entry in entries:
+		line = locate(file_lines("HEAD", entry["path"]), entry) if entry["path"] in changed else None
+
+		if line is None:
+			keep.append(entry)
+
+			continue
+
+		if line != entry["line"]:
+			if entry.get("end"):
+				entry["end"] += line - entry["line"]
+
+			entry["line"] = line
+
+		attach.append(entry)
+
+	if attach:
+		note = read_note("HEAD") + attach
+
+		with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as f:
+			f.write(write_jsonl(note))
+
+		try:
+			git("notes", "--ref", NOTES_REF, "add", "-f", "-F", f.name, "HEAD")
+		finally:
+			os.unlink(f.name)
+
+		print(f"git why: attached {len(attach)} note(s) to {git('rev-parse', '--short', 'HEAD').stdout.strip()}", file=sys.stderr)
+
+	write_pending(keep)
+
+
+def blame_line(path, line):
+	"""(commit, original path, original line) of PATH:LINE in the working tree."""
+
+	result = git("blame", "--porcelain", "-L", f"{line},{line}", "--", path, check=False)
+
+	if result.returncode != 0:
+		sys.exit(result.stderr.strip())
+
+	out = result.stdout.splitlines()
+	sha, orig_line = out[0].split()[:2]
+	orig_path = path
+
+	for row in out[1:]:
+		if row.startswith("filename "):
+			orig_path = row[len("filename "):]
+
+	return sha, orig_path, int(orig_line)
+
+
+def covers(entry, line, at):
+	return at is not None and at <= line <= at + span(entry)
+
+
+def cmd_show(args):
+	path, line, _ = parse_target(args.target)
+	path = repo_relative(path)
+	found = False
+	work = file_lines(None, path)
+
+	for entry in read_pending():
+		if entry["path"] == path and covers(entry, line, locate(work, entry)):
+			print(f"(uncommitted) {path}:{line}")
+			print(format_entry(entry))
+
+			found = True
+
+	sha, orig_path, orig_line = blame_line(path, line)
+
+	if set(sha) == {"0"}:
+		if not found:
+			print(f"{path}:{line} is not committed yet and has no pending note")
+
+		return
+
+	entries = [e for e in read_note(sha) if e["path"] == orig_path]
+	lines = file_lines(sha, orig_path)
+	subject = git("log", "-1", "--format=%h %s", sha).stdout.strip()
+
+	for entry in entries:
+		if covers(entry, orig_line, locate(lines, entry)):
+			print(f"{path}:{line}  <- {subject}" + (f" ({orig_path}:{orig_line} there)" if (orig_path, orig_line) != (path, line) else ""))
+			print(format_entry(entry))
+
+			found = True
+
+	if not found:
+		print(f"{path}:{line} last changed in {subject}: no note for this line")
+
+		if entries:
+			print(f"other notes on that commit for {orig_path}:")
+
+			for entry in entries:
+				print(f"  line {locate(lines, entry) or '?'}: {entry['why'][:70]}")
+
+
+def cmd_log(args):
+	revs = git("rev-list", *(args.range or ["-n", "20", "HEAD"])).stdout.split()
+
+	for sha in revs:
+		entries = read_note(sha)
+
+		if not entries:
+			continue
+
+		print(git("log", "-1", "--format=%h %s", sha).stdout.strip())
+
+		for entry in entries:
+			print(f"  {entry['path']}:{entry['line']}  {entry['anchor']['exact'].strip()[:60]}")
+			print("  " + format_entry(entry).replace("\n", "\n  "))
+
+		print()
+
+
+def blame_map(rev_range, head, path):
+	"""{(commit, original path, original line): final line} for PATH at HEAD."""
+
+	result = git("blame", "--porcelain", rev_range, "--", path, check=False)
+
+	if result.returncode != 0:
+		return {}
+
+	mapping = {}
+	current = None
+	filenames = {}
+
+	for row in result.stdout.splitlines():
+		if row.startswith("\t"):
+			sha, orig, final = current
+			mapping[(sha, filenames.get(sha, path), orig)] = final
+
+			continue
+
+		parts = row.split()
+
+		if len(parts) >= 3 and len(parts[0]) == 40 and all(c in "0123456789abcdef" for c in parts[0]):
+			current = (parts[0], int(parts[1]), int(parts[2]))
+		elif row.startswith("filename "):
+			filenames[current[0]] = row[len("filename "):]
+
+	return mapping
+
+
+def cmd_pr(args):
+	base, _, head = args.range.partition("..")
+	head = head or "HEAD"
+	commits = git("rev-list", "--reverse", f"{base}..{head}").stdout.split()
+	maps = {}
+	annotations = []
+	dropped = []
+	warnings = 0
+
+	for sha in commits:
+		for entry in read_note(sha):
+			path = entry["path"]
+
+			if path not in maps:
+				maps[path] = blame_map(f"{base}..{head}", head, path)
+
+			at = locate(file_lines(sha, path), entry)
+			final = maps[path].get((sha, path, at)) if at else None
+
+			if final is None:
+				dropped.append((sha, entry))
+
+				continue
+
+			note = format_entry(entry, markdown=True)
+
+			if entry.get("extension") and not entry.get("use_case"):
+				warnings += 1
+
+			annotations.append({"file": path, "line": final, "note": note})
+
+	annotations.sort(key=lambda a: (a["file"], a["line"]))
+	output = json.dumps(annotations, indent=1, ensure_ascii=False)
+
+	if args.output:
+		with open(args.output, "w", encoding="utf-8") as f:
+			f.write(output + "\n")
+	else:
+		print(output)
+
+	print(f"git why: {len(annotations)} placed, {len(dropped)} superseded, {warnings} without a use case", file=sys.stderr)
+
+	for sha, entry in dropped:
+		print(f"  superseded: {sha[:10]} {entry['path']}:{entry['line']}  {entry['why'][:60]}", file=sys.stderr)
+
+
+def pr_annotations(base, head):
+	"""(annotations, superseded) for the commits in BASE..HEAD."""
+
+	commits = git("rev-list", "--reverse", f"{base}..{head}").stdout.split()
+	maps = {}
+	annotations = []
+	dropped = []
+
+	for sha in commits:
+		for entry in read_note(sha):
+			path = entry["path"]
+
+			if path not in maps:
+				maps[path] = blame_map(f"{base}..{head}", head, path)
+
+			at = locate(file_lines(sha, path), entry)
+			final = maps[path].get((sha, path, at)) if at else None
+
+			if final is None:
+				dropped.append((sha, entry))
+			else:
+				annotations.append((path, final, entry))
+
+	annotations.sort(key=lambda a: (a[0], a[1]))
+
+	return annotations, dropped
+
+
+def cmd_post(args):
+	"""Post the notes of BASE..HEAD as one COMMENT review on a GitHub PR."""
+
+	base, _, head = args.range.partition("..")
+	head = head or "HEAD"
+	annotations, dropped = pr_annotations(base, head)
+	comments = []
+
+	for path, line, entry in annotations:
+		public = {k: v for k, v in entry.items() if k not in ("source", "reconstructed")}
+		comments.append({"path": path, "line": line, "side": "RIGHT", "body": format_entry(public, markdown=True)})
+
+	payload = {
+		"body": args.body,
+		"comments": comments,
+		"commit_id": git("rev-parse", head).stdout.strip(),
+		"event": "COMMENT",
+	}
+
+	if args.dry_run or not comments:
+		print(json.dumps(payload, indent=1, ensure_ascii=False))
+		print(f"git why: {len(comments)} comment(s), {len(dropped)} superseded (not posted)", file=sys.stderr)
+
+		return
+
+	result = subprocess.run(
+		["gh", "api", "-X", "POST", f"repos/{args.repo}/pulls/{args.number}/reviews", "--input", "-", "--jq", ".html_url"],
+		capture_output=True, input=json.dumps(payload), text=True)
+
+	if result.returncode != 0:
+		sys.exit(result.stderr.strip())
+
+	print(result.stdout.strip())
+
+
+def cmd_install(args):
+	git("config", "notes.rewriteRef", NOTES_REF)
+	git("config", "notes.rewriteMode", "concatenate")
+	git("config", "notes.rewrite.amend", "true")
+	git("config", "notes.rewrite.rebase", "true")
+
+	print("notes on refs/notes/why now follow amend, rebase and squash in this repo")
+	print("post-commit hook must run: git why hook")
+
+
+def main():
+	argv = sys.argv[1:]
+	commands = {"add", "set", "post", "pending", "show", "log", "pr", "hook", "install", "-h", "--help"}
+
+	if argv and argv[0] not in commands:
+		argv = ["show", *argv]
+
+	parser = argparse.ArgumentParser(prog="git why", description=__doc__.split("\n\n")[0])
+	sub = parser.add_subparsers(dest="command", required=True)
+
+	p = sub.add_parser("add", help="record why a line changed (before committing)")
+	p.add_argument("target", metavar="FILE:LINE[-END]")
+	p.add_argument("--why", required=True)
+	p.add_argument("--alternatives")
+	p.add_argument("--verified")
+	p.add_argument("--use-case", dest="use_case")
+	p.add_argument("--extension", action="store_true", help="adds an option, override or extension point")
+	p.add_argument("--reconstructed", action="store_true", help="reason written after the fact")
+	p.add_argument("--before", help="what the old code did")
+	p.add_argument("--change", help="what this change does")
+	p.add_argument("--retro", action="store_true", help="attach to the commit that last changed the line at --rev (implies --reconstructed)")
+	p.add_argument("--rev", default="HEAD")
+	p.add_argument("--source", help="where the reason comes from, e.g. memory, notes")
+	p.set_defaults(func=cmd_add)
+
+	sub.add_parser("pending").set_defaults(func=cmd_pending)
+
+	p = sub.add_parser("set", help="change fields of an existing note entry: KEY=VALUE (empty VALUE removes)")
+	p.add_argument("commit")
+	p.add_argument("target", metavar="FILE:LINE (as recorded on that commit)")
+	p.add_argument("fields", nargs="+", metavar="KEY=VALUE")
+	p.set_defaults(func=cmd_set)
+
+	p = sub.add_parser("show", help="why does FILE:LINE look like this")
+	p.add_argument("target", metavar="FILE:LINE")
+	p.set_defaults(func=cmd_show)
+
+	p = sub.add_parser("log")
+	p.add_argument("range", nargs="*")
+	p.set_defaults(func=cmd_log)
+
+	p = sub.add_parser("pr", help="hub annotations JSON for a PR range")
+	p.add_argument("range", metavar="BASE..HEAD")
+	p.add_argument("-o", "--output")
+	p.set_defaults(func=cmd_pr)
+
+	p = sub.add_parser("post", help="post the notes of a PR range as a GitHub COMMENT review")
+	p.add_argument("range", metavar="BASE..HEAD")
+	p.add_argument("--repo", required=True, help="OWNER/REPO of the PR")
+	p.add_argument("--number", required=True)
+	p.add_argument("--body", default="Notes on the non-obvious changes: for each one, what the code did before, what changed and why.")
+	p.add_argument("--dry-run", action="store_true", help="print the review payload instead of posting")
+	p.set_defaults(func=cmd_post)
+
+	sub.add_parser("hook").set_defaults(func=cmd_hook)
+	sub.add_parser("install").set_defaults(func=cmd_install)
+
+	args = parser.parse_args(argv)
+
+	args.func(args)
+
+
+if __name__ == "__main__":
+	main()

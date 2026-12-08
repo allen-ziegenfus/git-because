@@ -1,0 +1,9 @@
+#!/bin/bash
+
+# post-commit hook: attach pending `git why` reasons to the new commit as notes
+# on refs/notes/why. Does nothing when there is no pending file.
+
+if [[ -s "$(git rev-parse --absolute-git-dir)/why-pending.jsonl" ]] && command -v git-why &> /dev/null
+then
+	git-why hook || true
+fi
