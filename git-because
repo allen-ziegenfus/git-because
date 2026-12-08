@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""git why: keep the reasoning behind code changes in git notes (refs/notes/why).
+"""git because: keep the reasoning behind code changes in git notes (refs/notes/because).
 
 Entries live apart from the source tree. While coding they wait in a pending
 file inside the git dir; the post-commit hook attaches them to the commit as a
-note (JSON Lines). Read them back on the source (`git why FILE:LINE`, through
-git blame), per commit (`git why log`), or for a PR (`git why pr BASE..HEAD`,
+note (JSON Lines). Read them back on the source (`git because FILE:LINE`, through
+git blame), per commit (`git because log`), or for a PR (`git because pr BASE..HEAD`,
 hub annotations JSON).
 
-  git why add FILE:LINE[-END] --why TEXT [--alternatives T] [--verified T]
+  git because add FILE:LINE[-END] --why TEXT [--alternatives T] [--verified T]
               [--use-case T] [--extension] [--reconstructed]
-  git why pending
-  git why FILE:LINE            (same as: git why show FILE:LINE)
-  git why log [REV-RANGE]
-  git why pr BASE..HEAD [-o annotations.json]
-  git why hook                 (run from post-commit)
-  git why install              (repo config: notes follow rebase/amend/squash)
+  git because pending
+  git because FILE:LINE            (same as: git because show FILE:LINE)
+  git because log [REV-RANGE]
+  git because pr BASE..HEAD [-o annotations.json]
+  git because hook                 (run from post-commit)
+  git because install              (repo config: notes follow rebase/amend/squash)
 """
 
 import argparse
@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-NOTES_REF = "refs/notes/why"
+NOTES_REF = "refs/notes/because"
 
 
 def git(*args, check=True, input=None):
@@ -41,7 +41,7 @@ def git(*args, check=True, input=None):
 def pending_path():
 	git_dir = git("rev-parse", "--absolute-git-dir").stdout.strip()
 
-	return os.path.join(git_dir, "why-pending.jsonl")
+	return os.path.join(git_dir, "because-pending.jsonl")
 
 
 def read_jsonl(text):
@@ -189,6 +189,9 @@ def format_entry(entry, markdown=False):
 			"⚠️ **No concrete use case yet.** Consider dropping this until one exists."
 			if markdown else "  ! extension point without a concrete use case")
 
+	if entry.get("session") and not markdown:
+		parts.append(f"  Session: {entry['session']}")
+
 	if entry.get("source"):
 		parts.append(f"_Source: {entry['source']}_" if markdown else f"  Source: {entry['source']}")
 
@@ -213,26 +216,7 @@ def cmd_add(args):
 	if not 1 <= line <= len(lines) or (end and not line <= end <= len(lines)):
 		sys.exit(f"{path} has {len(lines)} lines")
 
-	entry = {
-		"path": path,
-		"line": line,
-		"anchor": make_anchor(lines, line),
-		"why": args.why,
-		"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-	}
-
-	if end and end != line:
-		entry["end"] = end
-
-	for key in ("before", "change", "alternatives", "verified", "use_case", "source"):
-		if getattr(args, key):
-			entry[key] = getattr(args, key)
-
-	if args.extension:
-		entry["extension"] = True
-
-	if args.reconstructed:
-		entry["reconstructed"] = True
+	entry = build_entry(args, path, line, end, lines)
 
 	entries = read_pending()
 
@@ -260,6 +244,11 @@ def build_entry(args, path, line, end, lines):
 	for key in ("before", "change", "alternatives", "verified", "use_case", "source"):
 		if getattr(args, key):
 			entry[key] = getattr(args, key)
+
+	session = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+	if session and not args.retro:
+		entry["session"] = session
 
 	if args.extension:
 		entry["extension"] = True
@@ -372,7 +361,7 @@ def cmd_hook(args):
 		finally:
 			os.unlink(f.name)
 
-		print(f"git why: attached {len(attach)} note(s) to {git('rev-parse', '--short', 'HEAD').stdout.strip()}", file=sys.stderr)
+		print(f"git because: attached {len(attach)} note(s) to {git('rev-parse', '--short', 'HEAD').stdout.strip()}", file=sys.stderr)
 
 	write_pending(keep)
 
@@ -529,7 +518,7 @@ def cmd_pr(args):
 	else:
 		print(output)
 
-	print(f"git why: {len(annotations)} placed, {len(dropped)} superseded, {warnings} without a use case", file=sys.stderr)
+	print(f"git because: {len(annotations)} placed, {len(dropped)} superseded, {warnings} without a use case", file=sys.stderr)
 
 	for sha, entry in dropped:
 		print(f"  superseded: {sha[:10]} {entry['path']}:{entry['line']}  {entry['why'][:60]}", file=sys.stderr)
@@ -572,7 +561,7 @@ def cmd_post(args):
 	comments = []
 
 	for path, line, entry in annotations:
-		public = {k: v for k, v in entry.items() if k not in ("source", "reconstructed")}
+		public = {k: v for k, v in entry.items() if k not in ("source", "reconstructed", "session")}
 		comments.append({"path": path, "line": line, "side": "RIGHT", "body": format_entry(public, markdown=True)})
 
 	payload = {
@@ -584,7 +573,7 @@ def cmd_post(args):
 
 	if args.dry_run or not comments:
 		print(json.dumps(payload, indent=1, ensure_ascii=False))
-		print(f"git why: {len(comments)} comment(s), {len(dropped)} superseded (not posted)", file=sys.stderr)
+		print(f"git because: {len(comments)} comment(s), {len(dropped)} superseded (not posted)", file=sys.stderr)
 
 		return
 
@@ -598,24 +587,81 @@ def cmd_post(args):
 	print(result.stdout.strip())
 
 
+def cmd_search(args):
+	"""Notes on any commit whose fields contain all the words."""
+
+	words = [w.lower() for w in args.words]
+	result = git("notes", "--ref", NOTES_REF, "list", check=False)
+
+	for row in result.stdout.splitlines():
+		blob, sha = row.split()
+
+		for entry in read_jsonl(git("cat-file", "-p", blob).stdout):
+			text = " ".join(str(v) for k, v in entry.items() if k != "anchor").lower()
+
+			if all(w in text for w in words):
+				subject = git("log", "-1", "--format=%h %s", sha, check=False).stdout.strip() or sha[:10]
+
+				print(f"{subject}\n  {entry['path']}:{entry['line']}  {entry['anchor']['exact'].strip()[:60]}")
+				print("  " + format_entry(entry).replace("\n", "\n  "))
+				print()
+
+
+def check_enabled():
+	"""because.check is true, or the repo is under a GIT_BECAUSE_ROOTS prefix."""
+
+	if git("config", "--bool", "because.check", check=False).stdout.strip() == "true":
+		return True
+
+	top = git("rev-parse", "--show-toplevel").stdout.strip()
+
+	return any(
+		root and top.startswith(root.rstrip("/") + "/")
+		for root in os.environ.get("GIT_BECAUSE_ROOTS", "").split(":"))
+
+
+def cmd_check(args):
+	"""Pre-commit: list staged files that have no pending reason."""
+
+	if os.environ.get("GIT_BECAUSE_SKIP") == "1" or not check_enabled():
+		return
+
+	staged = git("diff", "--cached", "--name-only", "--diff-filter=AM").stdout.split()
+	covered = {e["path"] for e in read_pending()}
+	missing = [p for p in staged if p not in covered]
+
+	if not missing:
+		return
+
+	strict = git("config", "--bool", "because.strict", check=False).stdout.strip() == "true"
+
+	print(f"git because: no reason recorded for {len(missing)} staged file(s): {', '.join(missing)}", file=sys.stderr)
+	print("  record the non-obvious changes with: git because add FILE:LINE --why ...", file=sys.stderr)
+
+	if strict:
+		print("  (because.strict is true; commit with GIT_BECAUSE_SKIP=1 to skip)", file=sys.stderr)
+
+		sys.exit(1)
+
+
 def cmd_install(args):
 	git("config", "notes.rewriteRef", NOTES_REF)
 	git("config", "notes.rewriteMode", "concatenate")
 	git("config", "notes.rewrite.amend", "true")
 	git("config", "notes.rewrite.rebase", "true")
 
-	print("notes on refs/notes/why now follow amend, rebase and squash in this repo")
-	print("post-commit hook must run: git why hook")
+	print("notes on refs/notes/because now follow amend, rebase and squash in this repo")
+	print("post-commit hook must run: git because hook")
 
 
 def main():
 	argv = sys.argv[1:]
-	commands = {"add", "set", "post", "pending", "show", "log", "pr", "hook", "install", "-h", "--help"}
+	commands = {"add", "set", "post", "search", "check", "pending", "show", "log", "pr", "hook", "install", "-h", "--help"}
 
 	if argv and argv[0] not in commands:
 		argv = ["show", *argv]
 
-	parser = argparse.ArgumentParser(prog="git why", description=__doc__.split("\n\n")[0])
+	parser = argparse.ArgumentParser(prog="git because", description=__doc__.split("\n\n")[0])
 	sub = parser.add_subparsers(dest="command", required=True)
 
 	p = sub.add_parser("add", help="record why a line changed (before committing)")
@@ -630,6 +676,7 @@ def main():
 	p.add_argument("--change", help="what this change does")
 	p.add_argument("--retro", action="store_true", help="attach to the commit that last changed the line at --rev (implies --reconstructed)")
 	p.add_argument("--rev", default="HEAD")
+	p.add_argument("--session", help="session that wrote the change (default: $CLAUDE_CODE_SESSION_ID)")
 	p.add_argument("--source", help="where the reason comes from, e.g. memory, notes")
 	p.set_defaults(func=cmd_add)
 
@@ -649,7 +696,7 @@ def main():
 	p.add_argument("range", nargs="*")
 	p.set_defaults(func=cmd_log)
 
-	p = sub.add_parser("pr", help="hub annotations JSON for a PR range")
+	p = sub.add_parser("pr", help="{file, line, note} JSON of the notes on a PR's final diff")
 	p.add_argument("range", metavar="BASE..HEAD")
 	p.add_argument("-o", "--output")
 	p.set_defaults(func=cmd_pr)
@@ -661,6 +708,12 @@ def main():
 	p.add_argument("--body", default="Notes on the non-obvious changes: for each one, what the code did before, what changed and why.")
 	p.add_argument("--dry-run", action="store_true", help="print the review payload instead of posting")
 	p.set_defaults(func=cmd_post)
+
+	p = sub.add_parser("search", help="find notes containing all the words")
+	p.add_argument("words", nargs="+")
+	p.set_defaults(func=cmd_search)
+
+	sub.add_parser("check", help="pre-commit: warn about staged files without a reason").set_defaults(func=cmd_check)
 
 	sub.add_parser("hook").set_defaults(func=cmd_hook)
 	sub.add_parser("install").set_defaults(func=cmd_install)

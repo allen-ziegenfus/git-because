@@ -1,13 +1,13 @@
 #!/bin/bash
 
 # Claude Code Stop hook: when the session's repo has uncommitted changes to
-# files with no pending `git why` reason, ask Claude once to record reasons for
+# files with no pending `git because` reason, ask Claude once to record reasons for
 # the non-obvious ones. Asks again only when the diff changes, and never twice
 # in a row (stop_hook_active).
 #
 # Which repos: the session's working directory, when it is inside a git work
-# tree and either `git config why.remind` is true there or its path starts with
-# one of the colon-separated prefixes in GIT_WHY_ROOTS.
+# tree and either `git config because.remind` is true there or its path starts with
+# one of the colon-separated prefixes in GIT_BECAUSE_ROOTS.
 
 function main {
 	local input
@@ -48,7 +48,7 @@ function main {
 
 	local pending_file
 
-	pending_file="$(git -C "${repo}" rev-parse --absolute-git-dir)/why-pending.jsonl"
+	pending_file="$(git -C "${repo}" rev-parse --absolute-git-dir)/because-pending.jsonl"
 
 	local file
 	local uncovered=()
@@ -66,7 +66,7 @@ function main {
 		return
 	fi
 
-	local state_dir="${XDG_RUNTIME_DIR:-/tmp}/git-why-stop"
+	local state_dir="${XDG_RUNTIME_DIR:-/tmp}/git-because-stop"
 
 	mkdir -p "${state_dir}"
 
@@ -85,22 +85,22 @@ function main {
 
 	echo "${diff_hash}" > "${state_file}"
 
-	jq -n --arg reason "git why: these changed files in ${repo} have no pending reason yet: $(printf '%s, ' "${uncovered[@]}" | sed 's/, $//')
+	jq -n --arg reason "git because: these changed files in ${repo} have no pending reason yet: $(printf '%s, ' "${uncovered[@]}" | sed 's/, $//')
 
-For each non-obvious change you made, run git why add FILE:LINE --why \"...\" from the repo (add --before, --change, --alternatives, --verified; --extension plus --use-case for a new option or extension point). Skip trivial edits and files you did not change; then finish your reply." '{decision: "block", reason: $reason}'
+For each non-obvious change you made, run git because add FILE:LINE --why \"...\" from the repo (add --before, --change, --alternatives, --verified; --extension plus --use-case for a new option or extension point). Skip trivial edits and files you did not change; then finish your reply." '{decision: "block", reason: $reason}'
 }
 
 function _is_enabled {
 	local repo="${1}"
 
-	if [[ "$(git -C "${repo}" config --bool why.remind 2> /dev/null)" == "true" ]]
+	if [[ "$(git -C "${repo}" config --bool because.remind 2> /dev/null)" == "true" ]]
 	then
 		return 0
 	fi
 
 	local root
 
-	IFS=: read -r -a roots <<< "${GIT_WHY_ROOTS}"
+	IFS=: read -r -a roots <<< "${GIT_BECAUSE_ROOTS}"
 
 	for root in "${roots[@]}"
 	do

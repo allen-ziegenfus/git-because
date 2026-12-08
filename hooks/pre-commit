@@ -1,0 +1,11 @@
+#!/bin/bash
+
+# pre-commit hook: warn about staged files that have no `git because` reason.
+# Runs in repos with `git config because.check true` (or under GIT_BECAUSE_ROOTS).
+# Blocks the commit only when `git config because.strict` is true;
+# GIT_BECAUSE_SKIP=1 skips the check.
+
+if command -v git-because &> /dev/null
+then
+	git-because check
+fi
